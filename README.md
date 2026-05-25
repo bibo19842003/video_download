@@ -6,6 +6,16 @@
 pip install -r requirements.txt
 ```
 
+## 生成图标
+
+首次运行前，建议先生成应用图标：
+
+```bash
+python create_icon.py
+```
+
+或者双击运行后，程序会自动尝试加载图标。
+
 ## 使用方法
 
 ### GUI 版本 (推荐)

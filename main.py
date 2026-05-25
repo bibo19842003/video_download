@@ -132,21 +132,31 @@ def download_single_segment(args):
     """下载单个视频片段的函数（多线程用）"""
     i, segment_url, temp_dir, headers = args
     
-    try:
-        segment_response = requests.get(segment_url, headers=headers, timeout=30)
-        segment_response.raise_for_status()
-        
-        ts_file = temp_dir / f'segment_{i:05d}.ts'
-        with open(ts_file, 'wb') as f:
-            f.write(segment_response.content)
-        
-        return (i, ts_file, True)
-    except Exception as e:
+    max_retries = 5
+    for retry in range(max_retries):
         try:
-            safe_print(f'\nSegment {i} failed: {e}')
-        except:
-            pass
-        return (i, None, False)
+            segment_response = requests.get(segment_url, headers=headers, timeout=30)
+            segment_response.raise_for_status()
+            
+            ts_file = temp_dir / f'segment_{i:05d}.ts'
+            with open(ts_file, 'wb') as f:
+                f.write(segment_response.content)
+            
+            return (i, ts_file, True)
+        except Exception as e:
+            if retry < max_retries - 1:
+                try:
+                    safe_print(f'\nSegment {i} failed, retrying {retry + 1}/{max_retries}')
+                except:
+                    pass
+                import time
+                time.sleep(1)
+            else:
+                try:
+                    safe_print(f'\nSegment {i} failed after {max_retries} retries')
+                except:
+                    pass
+                return (i, None, False)
 
 def download_m3u8_video(m3u8_url, output_path, max_workers=10):
     headers = {
@@ -173,36 +183,55 @@ def download_m3u8_video(m3u8_url, output_path, max_workers=10):
     temp_dir = Path(output_path).parent / 'temp'
     temp_dir.mkdir(exist_ok=True)
     
-    # 准备下载任务列表
-    download_tasks = []
+    # 准备所有片段的下载信息
+    all_segments = []
     for i, segment in enumerate(playlist.segments):
         segment_url = segment.uri
         if not segment_url.startswith('http'):
             segment_url = urljoin(m3u8_url, segment_url)
-        download_tasks.append((i, segment_url, temp_dir, headers))
+        all_segments.append((i, segment_url, temp_dir, headers))
     
-    # 使用线程池下载
+    # 使用线程池下载，支持整轮重试
     segment_results = {}
+    max_rounds = 2  # 最多重试整轮下载 2 次
     
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(download_single_segment, task): task for task in download_tasks}
+    for round_num in range(max_rounds):
+        # 找出未下载或下载失败的片段
+        failed_tasks = []
+        for seg_info in all_segments:
+            i = seg_info[0]
+            if i not in segment_results or not segment_results[i][1]:
+                failed_tasks.append(seg_info)
         
-        for future in as_completed(futures):
+        if not failed_tasks:
+            break  # 所有都下载成功了
+        
+        if round_num > 0:
             try:
-                i, ts_file, success = future.result()
-                segment_results[i] = (ts_file, success)
-                
-                with lock:
-                    downloaded += 1
+                safe_print(f'Retrying {len(failed_tasks)} failed segments (round {round_num + 1}/{max_rounds})')
+            except:
+                pass
+        
+        # 下载当前需要的片段
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(download_single_segment, task): task for task in failed_tasks}
+            
+            for future in as_completed(futures):
+                try:
+                    i, ts_file, success = future.result()
+                    segment_results[i] = (ts_file, success)
+                    
+                    with lock:
+                        downloaded += 1
+                        try:
+                            print(f'\rDownload: {downloaded}/{total_segments}', end='')
+                        except:
+                            pass
+                except Exception as e:
                     try:
-                        print(f'\rDownload: {downloaded}/{total_segments}', end='')
+                        safe_print(f'\nDownload task failed: {e}')
                     except:
                         pass
-            except Exception as e:
-                try:
-                    safe_print(f'\nDownload task failed: {e}')
-                except:
-                    pass
     
     try:
         print()
@@ -211,7 +240,8 @@ def download_m3u8_video(m3u8_url, output_path, max_workers=10):
     
     # 检查是否所有片段都下载成功
     if len(segment_results) != total_segments or not all(result[1] for result in segment_results.values()):
-        safe_print('Some segments failed to download')
+        failed_count = sum(1 for r in segment_results.values() if not r[1])
+        safe_print(f'{failed_count}/{total_segments} segments failed')
         return False
     
     # 按顺序合并文件
@@ -223,7 +253,27 @@ def download_m3u8_video(m3u8_url, output_path, max_workers=10):
                     outfile.write(infile.read())
                 ts_file.unlink()
     
-    temp_dir.rmdir()
+    # 安全删除临时目录
+    if temp_dir.exists():
+        try:
+            import shutil
+            shutil.rmtree(temp_dir)
+        except Exception:
+            try:
+                # 如果shutil.rmtree失败，尝试逐个删除文件
+                for item in temp_dir.iterdir():
+                    if item.is_file():
+                        try:
+                            item.unlink()
+                        except:
+                            pass
+                # 再次尝试删除目录
+                try:
+                    temp_dir.rmdir()
+                except:
+                    pass
+            except Exception:
+                pass
     
     return True
 

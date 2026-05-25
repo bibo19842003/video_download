@@ -21,7 +21,8 @@ from PySide6.QtGui import QFont, QColor, QPalette
 class DownloadWorker(QObject):
     """后台下载工作线程"""
     log_signal = Signal(str)
-    progress_signal = Signal(int, int)  # current, total
+    progress_signal = Signal(int, int)  # 当前视频的片段进度 (current, total)
+    overall_progress_signal = Signal(int, int)  # 整体集数进度 (current, total)
     finished_signal = Signal(bool, str)
     episode_finished_signal = Signal(str, bool)
     
@@ -150,18 +151,25 @@ class DownloadWorker(QObject):
     def download_single_segment(self, args):
         i, segment_url, temp_dir, headers = args
         
-        try:
-            segment_response = requests.get(segment_url, headers=headers, timeout=30)
-            segment_response.raise_for_status()
-            
-            ts_file = temp_dir / f'segment_{i:05d}.ts'
-            with open(ts_file, 'wb') as f:
-                f.write(segment_response.content)
-            
-            return (i, ts_file, True)
-        except Exception as e:
-            self.safe_print(f'  片段 {i} 下载失败: {e}')
-            return (i, None, False)
+        max_retries = 5
+        for retry in range(max_retries):
+            try:
+                segment_response = requests.get(segment_url, headers=headers, timeout=30)
+                segment_response.raise_for_status()
+                
+                ts_file = temp_dir / f'segment_{i:05d}.ts'
+                with open(ts_file, 'wb') as f:
+                    f.write(segment_response.content)
+                
+                return (i, ts_file, True)
+            except Exception as e:
+                if retry < max_retries - 1:
+                    self.safe_print(f'  片段 {i} 下载失败 (重试 {retry + 1}/{max_retries}): {e}')
+                    import time
+                    time.sleep(1)
+                else:
+                    self.safe_print(f'  片段 {i} 下载失败 (已重试 {max_retries} 次): {e}')
+                    return (i, None, False)
     
     def download_m3u8_video(self, m3u8_url, output_path):
         headers = {
@@ -186,34 +194,55 @@ class DownloadWorker(QObject):
         temp_dir = Path(output_path).parent / 'temp'
         temp_dir.mkdir(exist_ok=True)
         
-        download_tasks = []
+        # 准备所有片段的下载信息
+        all_segments = []
         for i, segment in enumerate(playlist.segments):
             segment_url = segment.uri
             if not segment_url.startswith('http'):
                 segment_url = urljoin(m3u8_url, segment_url)
-            download_tasks.append((i, segment_url, temp_dir, headers))
+            all_segments.append((i, segment_url, temp_dir, headers))
         
         segment_results = {}
         lock = threading.Lock()
         
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = {executor.submit(self.download_single_segment, task): task for task in download_tasks}
+        # 最多重试整轮下载 2 次
+        max_rounds = 2
+        for round_num in range(max_rounds):
+            # 找出未下载或下载失败的片段
+            failed_tasks = []
+            for seg_info in all_segments:
+                i = seg_info[0]
+                if i not in segment_results or not segment_results[i][1]:
+                    failed_tasks.append(seg_info)
             
-            for future in as_completed(futures):
-                try:
-                    i, ts_file, success = future.result()
-                    segment_results[i] = (ts_file, success)
-                    
-                    with lock:
-                        downloaded += 1
-                        self.progress_signal.emit(downloaded, total_segments)
-                except Exception as e:
-                    self.safe_print(f'  下载任务失败: {e}')
+            if not failed_tasks:
+                break  # 所有都下载成功了
+            
+            if round_num > 0:
+                self.safe_print(f'  第 {round_num + 1} 轮重新下载 {len(failed_tasks)} 个失败片段...')
+            
+            # 下载当前需要的片段
+            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+                futures = {executor.submit(self.download_single_segment, task): task for task in failed_tasks}
+                
+                for future in as_completed(futures):
+                    try:
+                        i, ts_file, success = future.result()
+                        segment_results[i] = (ts_file, success)
+                        
+                        with lock:
+                            downloaded += 1
+                            self.progress_signal.emit(downloaded, total_segments)
+                    except Exception as e:
+                        self.safe_print(f'  下载任务失败: {e}')
         
+        # 检查是否所有都下载成功
         if len(segment_results) != total_segments or not all(result[1] for result in segment_results.values()):
-            self.safe_print('  部分片段下载失败')
+            failed_count = sum(1 for r in segment_results.values() if not r[1])
+            self.safe_print(f'  最终有 {failed_count}/{total_segments} 个片段下载失败')
             return False
         
+        # 合并文件
         with open(output_path, 'wb') as outfile:
             for i in range(total_segments):
                 ts_file, _ = segment_results[i]
@@ -222,8 +251,27 @@ class DownloadWorker(QObject):
                         outfile.write(infile.read())
                     ts_file.unlink()
         
+        # 安全删除临时目录
         if temp_dir.exists():
-            temp_dir.rmdir()
+            try:
+                import shutil
+                shutil.rmtree(temp_dir)
+            except Exception:
+                try:
+                    # 如果shutil.rmtree失败，尝试逐个删除文件
+                    for item in temp_dir.iterdir():
+                        if item.is_file():
+                            try:
+                                item.unlink()
+                            except:
+                                pass
+                    # 再次尝试删除目录
+                    try:
+                        temp_dir.rmdir()
+                    except:
+                        pass
+                except Exception:
+                    pass
         
         return True
     
@@ -238,6 +286,11 @@ class DownloadWorker(QObject):
             save_dir.mkdir(exist_ok=True)
             
             total_episodes = len(self.episodes)
+            completed_count = 0
+            
+            # 发送初始整体进度 (0 / total)
+            self.overall_progress_signal.emit(0, total_episodes)
+            
             for idx, episode in enumerate(self.episodes, 1):
                 if not self._is_running:
                     self.safe_print('下载已停止')
@@ -249,6 +302,8 @@ class DownloadWorker(QObject):
                 
                 if output_path.exists():
                     self.safe_print(f'[{idx}/{total_episodes}] {episode["name"]} 已存在，跳过')
+                    completed_count += 1
+                    self.overall_progress_signal.emit(completed_count, total_episodes)
                     self.episode_finished_signal.emit(episode['name'], True)
                     continue
                 
@@ -257,6 +312,8 @@ class DownloadWorker(QObject):
                 
                 if not play_url:
                     self.safe_print(f'  无法获取播放地址，跳过')
+                    completed_count += 1
+                    self.overall_progress_signal.emit(completed_count, total_episodes)
                     self.episode_finished_signal.emit(episode['name'], False)
                     continue
                 
@@ -264,6 +321,8 @@ class DownloadWorker(QObject):
                 
                 try:
                     success = self.download_m3u8_video(play_url, str(output_path))
+                    completed_count += 1
+                    self.overall_progress_signal.emit(completed_count, total_episodes)
                     if success:
                         self.safe_print(f'  ✓ {episode["name"]} 下载完成!')
                         self.episode_finished_signal.emit(episode['name'], True)
@@ -272,6 +331,8 @@ class DownloadWorker(QObject):
                         self.episode_finished_signal.emit(episode['name'], False)
                 except Exception as e:
                     self.safe_print(f'  下载异常: {e}')
+                    completed_count += 1
+                    self.overall_progress_signal.emit(completed_count, total_episodes)
                     self.episode_finished_signal.emit(episode['name'], False)
             
             self.safe_print('\n全部任务完成!')
@@ -295,6 +356,9 @@ class VideoDownloaderGUI(QMainWindow):
     def init_ui(self):
         self.setWindowTitle('视频下载器 - Video Downloader')
         self.setMinimumSize(900, 700)
+        
+        # 设置应用图标
+        self.set_app_icon()
         
         self.apply_theme()
         
@@ -434,8 +498,14 @@ class VideoDownloaderGUI(QMainWindow):
         ''')
         
         self.episodes_widget = QWidget()
+        self.episodes_widget.setStyleSheet('''
+            QWidget {
+                background-color: #1e1e2e;
+            }
+        ''')
         self.episodes_layout = QVBoxLayout(self.episodes_widget)
         scroll.setWidget(self.episodes_widget)
+        scroll.setMinimumHeight(400)
         episodes_layout.addWidget(scroll)
         
         episodes_group.setLayout(episodes_layout)
@@ -444,8 +514,36 @@ class VideoDownloaderGUI(QMainWindow):
         progress_group = QGroupBox('下载进度')
         progress_layout = QVBoxLayout()
         
+        # 整体进度条
+        overall_label = QLabel('📊 整体进度：')
+        overall_label.setStyleSheet('color: #bd93f9; font-size: 13px;')
+        progress_layout.addWidget(overall_label)
+        
         self.overall_progress = QProgressBar()
         self.overall_progress.setStyleSheet('''
+            QProgressBar {
+                border: 2px solid #44475a;
+                border-radius: 5px;
+                text-align: center;
+                background-color: #1e1e2e;
+                color: #f8f8f2;
+                height: 28px;
+            }
+            QProgressBar::chunk {
+                background-color: qlineargradient(spread:pad, x1:0, y1:0, x2:1, y2:0, 
+                    stop:0 #bd93f9, stop:1 #ff79c6);
+                border-radius: 3px;
+            }
+        ''')
+        progress_layout.addWidget(self.overall_progress)
+        
+        # 当前视频进度条
+        current_label = QLabel('🎬 当前视频：')
+        current_label.setStyleSheet('color: #8be9fd; font-size: 13px; margin-top: 10px;')
+        progress_layout.addWidget(current_label)
+        
+        self.current_progress = QProgressBar()
+        self.current_progress.setStyleSheet('''
             QProgressBar {
                 border: 2px solid #44475a;
                 border-radius: 5px;
@@ -460,7 +558,7 @@ class VideoDownloaderGUI(QMainWindow):
                 border-radius: 3px;
             }
         ''')
-        progress_layout.addWidget(self.overall_progress)
+        progress_layout.addWidget(self.current_progress)
         
         self.current_episode_label = QLabel('等待开始...')
         self.current_episode_label.setStyleSheet('color: #8be9fd; font-size: 14px;')
@@ -542,6 +640,53 @@ class VideoDownloaderGUI(QMainWindow):
         button_layout.addWidget(self.start_button)
         button_layout.addWidget(self.stop_button)
         main_layout.addLayout(button_layout)
+    
+    def set_app_icon(self):
+        """设置应用图标"""
+        import os
+        from PySide6.QtGui import QIcon
+        
+        # 尝试加载图标文件
+        icon_file = os.path.join(os.path.dirname(__file__), 'icon.png')
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+            return
+        
+        # 如果没有图标文件，尝试使用ICO
+        ico_file = os.path.join(os.path.dirname(__file__), 'icon.ico')
+        if os.path.exists(ico_file):
+            self.setWindowIcon(QIcon(ico_file))
+            return
+        
+        # 如果没有图标文件，创建一个简单的图标
+        try:
+            from PySide6.QtGui import QPainter, QColor, QPixmap, QPainterPath
+            from PySide6.QtCore import Qt
+            
+            # 创建一个简单的图标
+            pixmap = QPixmap(64, 64)
+            pixmap.fill(QColor('#282a36'))
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            
+            # 画一个下载箭头
+            painter.setBrush(QColor('#00ff88'))
+            painter.setPen(Qt.PenStyle.NoPen)
+            
+            # 箭头柄
+            painter.drawRect(27, 20, 10, 30)
+            # 箭头三角形
+            path = QPainterPath()
+            path.moveTo(32, 50)
+            path.lineTo(22, 38)
+            path.lineTo(42, 38)
+            path.closeSubpath()
+            painter.drawPath(path)
+            
+            painter.end()
+            self.setWindowIcon(QIcon(pixmap))
+        except Exception as e:
+            pass  # 如果都失败了，使用默认图标
     
     def apply_theme(self):
         palette = QPalette()
@@ -706,6 +851,7 @@ class VideoDownloaderGUI(QMainWindow):
         
         self.worker.log_signal.connect(self.append_log)
         self.worker.progress_signal.connect(self.update_progress)
+        self.worker.overall_progress_signal.connect(self.update_overall_progress)
         self.worker.episode_finished_signal.connect(self.on_episode_finished)
         self.worker.finished_signal.connect(self.on_download_finished)
         self.worker_thread.started.connect(self.worker.run)
@@ -713,18 +859,26 @@ class VideoDownloaderGUI(QMainWindow):
         self.worker_thread.start()
         self.total_episodes = len(selected_episodes)
         self.current_episode_idx = 0
+        
+        # 重置进度条
+        self.overall_progress.setValue(0)
+        self.current_progress.setValue(0)
+        self.overall_progress.setFormat('0/0 (0%)')
+        self.current_progress.setFormat('等待开始...')
     
     def update_progress(self, current, total):
         percentage = int((current / total) * 100)
-        self.overall_progress.setValue(percentage)
-        self.overall_progress.setFormat(f'{current}/{total} ({percentage}%)')
+        self.current_progress.setValue(percentage)
+        self.current_progress.setFormat(f'{current}/{total} ({percentage}%)')
+    
+    def update_overall_progress(self, current, total):
+        if total > 0:
+            percentage = int((current / total) * 100)
+            self.overall_progress.setValue(percentage)
+            self.overall_progress.setFormat(f'{current}/{total} ({percentage}%)')
     
     def on_episode_finished(self, episode_name, success):
-        self.current_episode_idx += 1
         self.current_episode_label.setText(f'已完成: {episode_name}')
-        overall_percent = int((self.current_episode_idx / self.total_episodes) * 100)
-        self.overall_progress.setValue(overall_percent)
-        self.overall_progress.setFormat(f'集数进度: {self.current_episode_idx}/{self.total_episodes} ({overall_percent}%)')
     
     def on_download_finished(self, success, message):
         self.start_button.setEnabled(True)
